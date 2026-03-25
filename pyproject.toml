@@ -44,7 +44,8 @@ classifiers = [
 dependencies = [
     "matplotlib>=3.3.0",
     "opencv-python>=4.6.0",
-    "pillow==9.5",
+    # "pillow==9.5",
+    "pillow",
     "pyyaml>=5.3.1",
     "requests>=2.23.0",
     "scipy>=1.4.1",

@@ -44,4 +44,4 @@ head:
 cerber:
   # indices here are along neck numeration, where 0 is the index of the backbone, 1 is the index of the first neck layer etc.
   # 2 is the number of the layer after which the layers will no longer be shared between tasks
-  [[2, [[13], [14]]]]
+  [[12, [[13], [14], [15]]]]

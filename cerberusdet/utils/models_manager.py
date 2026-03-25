@@ -22,6 +22,7 @@ from cerberusdet.utils.torch_utils import (
     torch_distributed_zero_first,
 )
 from torch.utils.tensorboard import SummaryWriter
+import torch.nn as nn
 
 LOGGER = logging.getLogger(__name__)
 
@@ -183,7 +184,7 @@ class ModelManager:
         if pretrained:
             LOGGER.info(f"Trying to restore weights from {self.weights} ...")
 
-            self.ckpt = torch.load(self.weights, map_location=device)  # load checkpoint
+            self.ckpt = torch.load(self.weights, map_location=device, weights_only=False)  # load checkpoint
             exclude = ["anchor"] if (cfg or self.hyp.get("anchors")) and not self.opt.resume else []  # exclude keys
 
             model = CerberusDet(
@@ -437,6 +438,25 @@ class ModelManager:
 
         return loggers
 
+
+# deprecated
+def freeze_model_2(model, freeze):
+    for k, v in model.named_parameters():
+        v.requires_grad = True  # train all layers
+
+        if any(x in k for x in freeze):
+            print("freezing %s" % k)
+            v.requires_grad = False
+
+    for i in range(13):
+        for m in model.blocks[i].modules():   # backbone
+            if isinstance(m, nn.BatchNorm2d):
+                m.eval()                      # 关键！
+                m.weight.requires_grad = False
+                m.bias.requires_grad = False
+            else:
+                for p in m.parameters():
+                    p.requires_grad = False
 
 def freeze_model(model, freeze):
     for k, v in model.named_parameters():

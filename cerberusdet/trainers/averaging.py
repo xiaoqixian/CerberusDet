@@ -191,7 +191,9 @@ class Averaging(BaseTrainer):
                     n_branches = max(len(serving_tasks), 1.0)
                     num_branches[idx] = torch.tensor(n_branches, device=self.device)
 
+            #w0 = model.blocks[0].model[0].conv.weight.detach().clone()
             self.optimizer_step(model, ema, num_branches)
+            #w1 = model.blocks[0].model[0].conv.weight.detach()
 
         # Scheduler
         lr = [x["lr"] for x in self.optimizer.param_groups]  # for loggers
@@ -238,6 +240,36 @@ def init_optimizer(g, lr, momentum, name="SGD"):
 
     return optimizer
 
+def __get_optimizer(model, hyp, name="SGD"):
+    decay = get_hyperparameter(hyp, "weight_decay")
+    lr = get_hyperparameter(hyp, "lr0")
+    momentum = get_hyperparameter(hyp, "momentum")
+
+    g0, g1, g2 = [], [], []  # decay, no_decay, bias
+    bn = tuple(v for k, v in nn.__dict__.items() if "Norm" in k)
+
+    for name, m in model.named_modules():
+        if hasattr(m, "bias") and isinstance(m.bias, nn.Parameter) and m.bias.requires_grad:
+            print(f"add {name} to g2")
+            g2.append(m.bias)
+
+        if isinstance(m, bn):
+            if m.weight is not None and m.weight.requires_grad:
+                g1.append(m.weight)
+        elif hasattr(m, "weight") and isinstance(m.weight, nn.Parameter) and m.weight.requires_grad:
+            g0.append(m.weight)
+
+    g = g0, g1, g2
+    optimizer = init_optimizer(g, lr, momentum, name)
+
+    optimizer.add_param_group({"params": g[0], "weight_decay": decay})  # add g0 with weight_decay
+    optimizer.add_param_group({"params": g[1], "weight_decay": 0.0})  # add g1 (BatchNorm2d weights)
+    LOGGER.info(
+        f"{colorstr('optimizer:')} {type(optimizer).__name__}(lr={lr}) with parameter groups "
+        f"{len(g[1])} weight(decay=0.0), {len(g[0])} weight(decay={decay}), {len(g[2])} bias"
+    )
+
+    return optimizer
 
 def get_optimizer(model, hyp, name="SGD"):
 

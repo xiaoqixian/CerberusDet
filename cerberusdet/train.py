@@ -123,7 +123,7 @@ def train(
     assert len(dataset) == model_manager.num_tasks
 
     # Optimizer
-    trainer = Averaging(device, model, model_manager, train_loader, val_loader, dataset, imgsz, gs)
+    trainer = Averaging(device, model, model_manager, train_loader, val_loader, dataset, imgsz, gs, loss_weights={"smoke": 5, "mask": 3, "helmet": 2})
 
     # Resume
     start_epoch = trainer.resume(model_manager.ckpt)
