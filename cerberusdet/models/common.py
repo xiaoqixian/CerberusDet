@@ -293,3 +293,23 @@ class Concat(nn.Module):
 
     def forward(self, x):
         return torch.cat(x, self.d)
+
+class DWConv2(nn.Module):
+    """深度可分离卷积 (Depthwise Separable Convolution)"""
+    def __init__(self, c1, c2, k=3, s=1, act=True):
+        """
+        c1: 输入通道数
+        c2: 输出通道数
+        k: 卷积核大小 (kernel_size)
+        s: 步长 (stride)
+        """
+        super().__init__()
+        # 第一步：Depthwise 卷积 (注意 g=c1，这是核心)
+        # 假设你的基础 Conv 类的参数顺序是 (in_ch, out_ch, kernel, stride, groups, act)
+        self.dw = Conv(c1, c1, k, s, g=c1, act=act) 
+        
+        # 第二步：Pointwise 卷积 (1x1 卷积，负责改变通道数和特征融合)
+        self.pw = Conv(c1, c2, 1, 1, act=act)
+
+    def forward(self, x):
+        return self.pw(self.dw(x))

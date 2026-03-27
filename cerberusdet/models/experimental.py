@@ -109,7 +109,7 @@ def attempt_load(weights: str, map_location=None, inplace=True, mlflow_url=None)
         file = Path(str(weights).strip().replace("'", ""))
         ckpt_path = str(file)
 
-    ckpt = torch.load(ckpt_path, map_location=map_location)  # load
+    ckpt = torch.load(ckpt_path, map_location=map_location, weights_only=False)  # load
 
     if not isinstance(ckpt, dict):
         # MLFlow can produce such
@@ -124,6 +124,47 @@ def attempt_load(weights: str, map_location=None, inplace=True, mlflow_url=None)
     # Compatibility updates
     for m in model.modules():
         if type(m) in [nn.Hardswish, nn.LeakyReLU, nn.ReLU, nn.ReLU6, nn.SiLU, Detect, Model]:
+            m.inplace = inplace  # pytorch 1.7.0 compatibility
+        elif type(m) is Conv:
+            m._non_persistent_buffers_set = set()  # pytorch 1.6.0 compatibility
+        elif type(m) is nn.Upsample and not hasattr(m, "recompute_scale_factor"):
+            m.recompute_scale_factor = None  # torch 1.11.0 compatibility
+
+    if not hasattr(model, "verbose"):
+        setattr(model, "verbose", True)
+
+    if hasattr(model, "cur_task"):
+        delattr(model, "cur_task")
+
+    return model  # return model
+
+def attempt_load2(weights: str, map_location=None, inplace=True, mlflow_url=None):
+    from cerberusdet.models.herb import HerbDet, HerbHead, BBNK
+
+    weights = str(weights)
+    # MlFlow Download from S3, if possible
+    if weights.startswith("models:/"):
+        init_mlflow(mlflow_url)
+        ckpt_path = attempt_mlflow_download(weights)
+    else:
+        file = Path(str(weights).strip().replace("'", ""))
+        ckpt_path = str(file)
+
+    ckpt = torch.load(ckpt_path, map_location=map_location, weights_only=False)  # load
+
+    if not isinstance(ckpt, dict):
+        # MLFlow can produce such
+        ckpt = {"model": ckpt}
+
+    if "epoch" in ckpt:
+        logger.info(f"LOADING {weights} from {ckpt['epoch']} epoch")
+    else:
+        logger.info(f"Loading {weights}...")
+    model: HerbDet = ckpt["ema" if ckpt.get("ema") else "model"].float().eval()  # FP32 model
+
+    # Compatibility updates
+    for m in model.modules():
+        if type(m) in [nn.Hardswish, nn.LeakyReLU, nn.ReLU, nn.ReLU6, nn.SiLU, HerbHead, BBNK]:
             m.inplace = inplace  # pytorch 1.7.0 compatibility
         elif type(m) is Conv:
             m._non_persistent_buffers_set = set()  # pytorch 1.6.0 compatibility

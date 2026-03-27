@@ -109,6 +109,11 @@ class Loss:
         self.proj = torch.arange(self.reg_max, dtype=torch.float, device=device)
 
     def preprocess(self, targets, batch_size, scale_tensor):
+        """
+        将一个包含所有图像目标的扁平化标注列表，
+        重新排列并填充为一个固定形状的 Batch 张量（形状为 [Batch, Max_Objects, 6]），
+        同时将坐标从归一化的 xywh 还原并转换为像素级的 xyxy 格式。
+        """
         if targets.shape[0] == 0:
             out = torch.zeros(batch_size, 0, 6, device=self.device)
         else:
@@ -151,12 +156,20 @@ class Loss:
             (batch["batch_idx"].view(-1, 1), batch["cls"].view(-1, 1), batch["prob"].view(-1, 1), batch["bboxes"]), 1
         )
         targets = self.preprocess(targets.to(self.device), batch_size, scale_tensor=imgsz[[1, 0, 1, 0]])
-        gt_labels, gt_probs, gt_bboxes = targets.split((1, 1, 4), 2)  # cls, prob, xyxy
+        gt_labels, _, gt_bboxes = targets.split((1, 1, 4), 2)  # cls, prob, xyxy
         mask_gt = gt_bboxes.sum(2, keepdim=True).gt_(0)
 
         # pboxes
+        # 将网络输出的预测结果还原成实际的边界框坐标
+        # GFL 输出的是边界框中心点到边界的距离分布，通过bbox_decode解码到xyxy形式
         pred_bboxes = self.bbox_decode(anchor_points, pred_distri)  # xyxy, (b, h*w, 4)
 
+        # pred_scores.sigmoid(): 计算的类别得分，并经过sigmoid激活
+        # pred_bboxes * stride_tensor: 乘以stride，将预测框恢复到原图分辨率大小
+        # 返回值：
+        #   target_bboxes: 每个正样本匹配到的真实框目标
+        #   target_scores: 每个正样本匹配到的类别得分
+        #   fg_mask: 前景掩码，标记预测框中哪些被选为了正样本
         _, target_bboxes, target_scores, fg_mask, _ = self.assigner[task](
             pred_scores.detach().sigmoid(), (pred_bboxes.detach() * stride_tensor).type(gt_bboxes.dtype),
             anchor_points * stride_tensor, gt_labels, gt_bboxes, mask_gt)
@@ -168,6 +181,7 @@ class Loss:
         loss[1] = self.bce[task](pred_scores, target_scores.to(dtype)).sum() / target_scores_sum  # BCE
 
         # bbox loss
+        # loss[2] 表示DFL损失，表示对于预测框的置信度
         if fg_mask.sum():
             target_bboxes /= stride_tensor
             loss[0], loss[2] = self.bbox_loss(pred_distri, pred_bboxes, anchor_points, target_bboxes, target_scores,

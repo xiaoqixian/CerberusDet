@@ -7,6 +7,7 @@ import numpy as np
 import torch
 import yaml
 from cerberusdet.models.cerberus import CerberusDet
+from cerberusdet.models.herb import HerbDet
 from cerberusdet.utils.checks import check_file
 from cerberusdet.utils.ckpt_utils import dict_to_cerber, intersect_dicts
 from cerberusdet.utils.general import check_dataset, colorstr, labels_to_class_weights, strip_optimizer
@@ -176,7 +177,6 @@ class ModelManager:
 
     def load_model(self, cfg, device, verbose=True):
         pretrained = self.weights.endswith(".pt")
-
         loaded = False
         if self.rank in [-1, 0]:
             print(self.hyp)
@@ -259,6 +259,27 @@ class ModelManager:
                 self.epochs += self.ckpt["epoch"]  # finetune additional epochs
 
         return model, ema
+
+    def load_model2(self, cfg, device, verbose=True):
+        if isinstance(cfg, str):
+            with open(cfg) as f:
+                cfg = yaml.safe_load(f)
+        pretrained = self.weights.endswith(".pt")
+
+        model = HerbDet(cfg=cfg, task_ids=self.task_ids, nc_list=self.data_dict["nc"]).to(device)
+        if pretrained:
+            self.ckpt = torch.load(self.weights, map_location=device, weights_only=False)  # load checkpoint
+            model.load_pretrained(self.ckpt)
+
+        ema = ModelEMA(model) if self.rank in [-1, 0] else None
+        if self.ckpt:
+            # EMA
+            if ema and self.ckpt.get("ema"):
+                LOGGER.info("Loading ema from ckpt..")
+                ema.ema.load_state_dict(self.ckpt["ema"].float().state_dict())
+                ema.updates = self.ckpt["updates"]
+        return model, ema
+        
 
     def save_model(
         self,

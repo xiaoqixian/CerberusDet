@@ -444,6 +444,7 @@ class CerberusDet(nn.Module):
             for index in controller.execution_chain:
                 idx = len(self.controllers[index].serving_tasks)
                 self.controllers[index].serving_tasks[task_id] = idx
+
         _, self.branching_points = self.execution_plan(list(self.heads.keys()))
 
     def create_nested_branch(

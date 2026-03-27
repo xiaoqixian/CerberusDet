@@ -6,7 +6,7 @@ import torch
 import yaml
 from cerberusdet.data.dataloaders import create_dataloader
 from cerberusdet.models.cerberus import CerberusDet
-from cerberusdet.models.experimental import attempt_load
+from cerberusdet.models.experimental import attempt_load, attempt_load2
 from cerberusdet.utils.checks import check_file, check_requirements
 from cerberusdet.utils.general import (
     box_iou,
@@ -179,7 +179,7 @@ def run(
         save_dir = increment_path(Path(project) / name, exist_ok=exist_ok, mkdir=True)  # increment run
 
         # Load model
-        model = attempt_load(weights, map_location=device, mlflow_url=mlflow_url)  # load FP32 model
+        model = attempt_load2(weights, map_location=device, mlflow_url=mlflow_url)  # load FP32 model
         print(f"Loaded model {type(model)} from {weights}:")
         print(model.info())
         model_info(model)
@@ -220,7 +220,6 @@ def run(
 
     # Dataloader
     if not training:
-
         if device.type != "cpu":
             model(torch.zeros(1, 3, imgsz, imgsz).to(device).type_as(next(model.parameters())), task_ids[0])  # run once
         task = task if task in ("train", "val", "test") else "val"  # path to train/val/test images
@@ -265,7 +264,8 @@ def run(
     for task_i, (task_id, nc, dataloader) in enumerate(zip(task_ids, tasks_nc, dataloaders)):
         seen = 0
         confusion_matrix = ConfusionMatrix(nc=nc)
-        names = model.names if hasattr(model, "names") else model.module.names
+        # names = model.names if hasattr(model, "names") else model.module.names
+        names = {'smoke': ['smoke'], 'mask': ['mask', 'nomask'], 'helmet': ['helmet', 'nohelmet']}
 
         if isinstance(names, list):
             names = {task_id: names}

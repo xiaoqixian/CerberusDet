@@ -17,7 +17,9 @@ from cerberusdet.data.datasets import LoadImagesAndLabels
 from cerberusdet.evolvers.predefined_evolvers import EVOLVER_TYPES
 from cerberusdet.models.cerberus import CerberusDet
 from cerberusdet.models.experimental import attempt_load
+from cerberusdet.models.herb import HerbDet
 from cerberusdet.trainers.averaging import Averaging
+from cerberusdet.trainers.averaging2 import Averaging2
 from cerberusdet.utils.checks import check_file, check_git_status, check_requirements
 from cerberusdet.utils.general import check_img_size, colorstr, get_latest_run, increment_path, init_seeds, set_logging
 from cerberusdet.utils.models_manager import ModelManager
@@ -70,7 +72,10 @@ def train(
 
     # Model, EMA
     verbose_model = not evolve
-    model, ema = model_manager.load_model(cfg, device, verbose_model)
+    if opt.old:
+        model, ema = model_manager.load_model(cfg, device, verbose_model)
+    else:
+        model, ema = model_manager.load_model2(cfg, device, verbose_model)
 
     # Image sizes
     gs = max(int(model.stride.max()), 32)  # grid size (max stride)
@@ -84,6 +89,8 @@ def train(
                 assert nl == head.nl
             assert hasattr(head, "stride")
 
+    elif isinstance(model, HerbDet):
+        nl = 3
     else:
         nl = model.model[-1].nl  # number of detection layers (used for scaling hyp['obj'])
     imgsz = check_img_size(opt.imgsz, gs)  # verify imgsz is gs-multiple
@@ -123,7 +130,10 @@ def train(
     assert len(dataset) == model_manager.num_tasks
 
     # Optimizer
-    trainer = Averaging(device, model, model_manager, train_loader, val_loader, dataset, imgsz, gs, loss_weights={"smoke": 5, "mask": 3, "helmet": 2})
+    if opt.old:
+        trainer = Averaging2(device, model, model_manager, train_loader, val_loader, dataset, imgsz, gs, loss_weights={"smoke": 5, "mask": 3, "helmet": 2})
+    else:
+        trainer = Averaging(device, model, model_manager, train_loader, val_loader, dataset, imgsz, gs, loss_weights={"smoke": 5, "mask": 3, "helmet": 2})
 
     # Resume
     start_epoch = trainer.resume(model_manager.ckpt)
@@ -332,6 +342,8 @@ def parse_opt(known=False):
     )
     parser.add_argument("--skip-batches", action="store_true",
                         help="skip batches of small datasets so that the model sees them only once per epoch.")
+
+    parser.add_argument("--old", action="store_true")
     opt = parser.parse_known_args()[0] if known else parser.parse_args()
     return opt
 
