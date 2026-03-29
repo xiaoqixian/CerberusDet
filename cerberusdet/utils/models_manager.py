@@ -60,7 +60,10 @@ class ModelManager:
         with torch_distributed_zero_first(local_rank):
             check_dataset(data_dict)  # check
 
-        if isinstance(data_dict["train"], list):
+        if data_dict.get("dataset", "") == "coco":
+            self.num_tasks = len(data_dict["task_ids"])
+            self.task_ids = data_dict["task_ids"]
+        elif isinstance(data_dict["train"], list):
             self.num_tasks = len(data_dict["train"])
             self.task_ids = data_dict["task_ids"]
         else:
@@ -266,7 +269,12 @@ class ModelManager:
                 cfg = yaml.safe_load(f)
         pretrained = self.weights.endswith(".pt")
 
-        model = HerbDet(cfg=cfg, task_ids=self.task_ids, nc_list=self.data_dict["nc"]).to(device)
+        task_ids = self.data_dict["task_ids"]
+        task_names = self.data_dict["names"]
+        assert len(task_ids) == len(task_names)
+        names = {tid:tname for tid, tname in zip(task_ids, task_names)}
+
+        model = HerbDet(cfg=cfg, task_ids=self.task_ids, nc_list=self.data_dict["nc"], names=names).to(device)
         if pretrained:
             self.ckpt = torch.load(self.weights, map_location=device, weights_only=False)  # load checkpoint
             model.load_pretrained(self.ckpt)

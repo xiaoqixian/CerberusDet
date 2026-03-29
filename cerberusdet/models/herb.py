@@ -138,9 +138,9 @@ class BBNK(nn.Module):
         return out
 
 class HerbHead(nn.Module):
-    anchors = torch.empty(0)  # init
-    strides = torch.empty(0)  # init
-    shape = None
+    anchors = {}
+    strides = {}
+    shape = {}
     export = False
 
     def __init__(self, task_nc: Dict, ch):
@@ -150,9 +150,11 @@ class HerbHead(nn.Module):
 
         self.stride = torch.tensor((8., 16., 32.))
         c2 = max((16, ch[0] // 4, self.reg_max * 4))
-        self.cv2 = nn.ModuleList(
-            nn.Sequential(Conv(x, c2, 3), Conv(c2, c2, 3), nn.Conv2d(c2, 4 * self.reg_max, 1)) for x in ch
-        )
+        self.task_cv2 = nn.ModuleDict()
+        for task_id in task_nc.keys():
+            self.task_cv2[task_id] = nn.ModuleList(
+                nn.Sequential(Conv(x, c2, 3), Conv(c2, c2, 3), nn.Conv2d(c2, 4 * self.reg_max, 1)) for x in ch
+            )
         c3 = ch[0]
         self.cv3 = nn.ModuleList(
             nn.Sequential(Conv(x, c3, 3), Conv(c3, c3, 3)) for x in ch
@@ -172,13 +174,15 @@ class HerbHead(nn.Module):
             return self.forward_train(x, task_id)
 
         og_task_id = task_id
-        og_x = x
         if task_id is None:
             task_id = list(self.task_nc.keys())
         elif isinstance(task_id, str):
             task_id = [task_id]
         
-        cv2_x = [self.cv2[i](x[i]) for i in range(len(x))]
+        cv2_out = []
+        for tid in task_id:
+            cv2 = self.task_cv2[tid]
+            cv2_out.append([cv2[i](x[i]) for i in range(len(x))])
 
         cv3_mid = [self.cv3[i](x[i]) for i in range(len(x))]
         cv3_out = []
@@ -186,65 +190,40 @@ class HerbHead(nn.Module):
             cv3_ll = self.task_cv3_ll[tid]
             cv3_out.append([cv3_ll[i](cv3_mid[i]) for i in range(len(cv3_mid))])
 
+        out = []
+        for i, (cv2_x, cv3_x) in enumerate(zip(cv2_out, cv3_out)):
+            z = [torch.cat((cv2_x[i], cv3_x[i]), 1) for i in range(len(cv2_x))]
+            anchors, strides = (a.transpose(0, 1) for a in make_anchors(z, self.stride, 0.5))
+            shape = z[0].shape
 
-        # 1. 优化开始
-        batch_size = cv2_x[0].shape[0]
-        box_channels = self.reg_max * 4
-
-        # 2. 锚框生成 (移出循环，只依赖 cv2_x 的空间形状)
-        # 注意: 如果 make_anchors 依赖输入特征图的空间维度，直接传入 cv2_x 即可
-        if self.shape != cv2_x[0].shape:
-            self.anchors, self.strides = (a.transpose(0, 1) for a in make_anchors(cv2_x, self.stride, 0.5))
-            self.shape = cv2_x[0].shape
-
-        # 3. 共享的 Box 计算 (移出循环，避免多任务重复计算 DFL)
-        # 直接使用 cv2_x 转换视角并拼接，替代原先的 cat -> split
-        box = torch.cat([xi.view(batch_size, box_channels, -1) for xi in cv2_x], dim=2)
-        
-        # 计算 DFL 和 BBox (由于回归分支共享，只需计算一次！)
-        dbox = dist2bbox(self.dfl(box), self.anchors.unsqueeze(0), xywh=True, dim=1) * self.strides
+            nc = self.task_nc[task_id[i]]
+            no = self.reg_max * 4 + nc
+            box, cls = torch.cat([xi.view(shape[0], no, -1) for xi in z], 2).split((self.reg_max*4, nc), 1)
+            dbox = dist2bbox(self.dfl(box), anchors.unsqueeze(0), xywh=True, dim=1) * strides
+            y = torch.cat((dbox, cls.sigmoid()), 1)
+            out.append((y, z))
 
         if isinstance(og_task_id, str):
-            tid = og_task_id
-            nc = self.task_nc[tid]
-            cv3_x_task = cv3_out[0]
-            # 直接处理 cv3_x_task，无需与 cv2_x 拼接
-            cls = torch.cat([xi.view(batch_size, nc, -1) for xi in cv3_x_task], dim=2)
-            
-            # 5. 最终拼接 (共享的 Box 结果 + 当前任务的 Cls 结果)
-            y = torch.cat((dbox, cls.sigmoid()), dim=1)
-            train_out = [torch.cat((cv2_x[i], cv3_out[0][i]), 1) for i in range(len(cv2_x))]
-            return (y, train_out)
-        else:
-            # 4. 任务特定的 Cls 计算 (保留在循环内)
-            out = {}
-            for tid, cv3_x_task in zip(task_id, cv3_out):
-                nc = self.task_nc[tid]
-                
-                # 直接处理 cv3_x_task，无需与 cv2_x 拼接
-                cls = torch.cat([xi.view(batch_size, nc, -1) for xi in cv3_x_task], dim=2)
-                
-                # 5. 最终拼接 (共享的 Box 结果 + 当前任务的 Cls 结果)
-                y = torch.cat((dbox, cls.sigmoid()), dim=1)
-                out[tid] = (y, og_x)
-            return out
+            return out[0]
+        return out
 
     def forward_train(self, x, task_id):
         assert isinstance(task_id, str)
         assert task_id in self.task_cv3_ll, f"Unknown task_id {task_id}"
-        assert len(x) == len(self.cv2)
 
+        cv2 = self.task_cv2[task_id]
         cv3_ll = self.task_cv3_ll[task_id]
         for i in range(len(x)):
-            x[i] = torch.cat((self.cv2[i](x[i]), cv3_ll[i](self.cv3[i](x[i]))), 1)
+            x[i] = torch.cat((cv2[i](x[i]), cv3_ll[i](self.cv3[i](x[i]))), 1)
         
         return x
 
     def bias_init(self):
         m = self
 
-        for a in m.cv2:
-            a[-1].bias.data[:] = 1.0
+        for cv2 in m.task_cv2.values():
+            for a in cv2:
+                a[-1].bias.data[:] = 1.0
 
         for task_id, cv3 in m.task_cv3_ll.items():
             for b, s in zip(cv3, m.stride):
@@ -259,7 +238,7 @@ class HeadInfo:
         self.stride = torch.tensor((8, 16, 32))
 
 class HerbDet(nn.Module):
-    def __init__(self, cfg, task_ids, nc_list):
+    def __init__(self, cfg, task_ids, nc_list, names):
         assert len(task_ids) == len(nc_list)
         super().__init__()
         self.stride = torch.tensor((8, 16, 32))
@@ -267,6 +246,7 @@ class HerbDet(nn.Module):
         task_nc = {task_ids[i]:nc_list[i] for i in range(len(task_ids))}
         self.head = HerbHead(task_nc, self.bbnk.out_ch)
         self.head.bias_init()
+        self.names = names
 
         # just for training
         if self.training:
@@ -326,7 +306,6 @@ if __name__ == "__main__":
         model = CerbDet(cfg)
     else:
         model = HerbDet(cfg, ["smoke", "mask", "helmet"], [1,2,2])
-    breakpoint()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if device.type != 'cuda':
         print("警告: 当前未检测到 CUDA，正在使用 CPU 测速，结果可能无法反映真实性能。")

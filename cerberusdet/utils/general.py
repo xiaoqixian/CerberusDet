@@ -128,6 +128,8 @@ def check_img_size(img_size, s=32):
 
 
 def check_dataset(data, autodownload=True):
+    if data.get("dataset", "") == "coco":
+        return
     # Download dataset if not found locally
     path = Path(data.get("path", ""))  # optional 'path' field
     if path:

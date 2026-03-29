@@ -1,11 +1,14 @@
 from cerberusdet.data.dataloaders import create_dataloader
+from cerberusdet.data.coco_dataset import create_coco_dataloaders
 from cerberusdet.utils.general import colorstr
-
 
 def create_data_loaders(
     data_dict, rank, world_size, opt, hyp, gs, imgsz, val_rect=True, val_pad=0.5, skip_train_load=False, balanced_sampler=True,
 ):
     workers, noval, batch_size, single_cls = opt.workers, opt.noval, opt.batch_size, opt.single_cls
+
+    if data_dict.get("dataset", "") == "coco":
+        return create_data_loaders_forcoco(data_dict, batch_size, imgsz)
 
     task_ids = data_dict["task_ids"]
     train_paths = data_dict["train"]
@@ -69,6 +72,17 @@ def create_data_loaders(
 
     return train_loaders, val_loaders, train_datasets, valid_datasets
 
+def create_data_loaders_forcoco(data_dict, batch_size, imgsz):
+    train_loaders, val_loaders, train_datasets, val_datasets = [], [], [], []
+    
+    for img_path, train_ann, val_ann in zip(data_dict["img_paths"], data_dict["train_ann"], data_dict["val_ann"]):
+        tl, vl, ts, vs = create_coco_dataloaders(img_path, train_ann, val_ann, imgsz, batch_size, augment=True)
+        train_loaders.append(tl)
+        val_loaders.append(vl)
+        train_datasets.append(ts)
+        val_datasets.append(vs)
+
+    return train_loaders, val_loaders, train_datasets, val_datasets
 
 def get_init_metrics_per_task(model_manager):
 

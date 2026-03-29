@@ -208,3 +208,5 @@ cython_debug/
 
 # PyCharm
 .idea/
+
+weights

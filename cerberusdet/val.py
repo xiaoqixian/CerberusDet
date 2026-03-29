@@ -264,8 +264,7 @@ def run(
     for task_i, (task_id, nc, dataloader) in enumerate(zip(task_ids, tasks_nc, dataloaders)):
         seen = 0
         confusion_matrix = ConfusionMatrix(nc=nc)
-        # names = model.names if hasattr(model, "names") else model.module.names
-        names = {'smoke': ['smoke'], 'mask': ['mask', 'nomask'], 'helmet': ['helmet', 'nohelmet']}
+        names = model.names if hasattr(model, "names") else model.module.names
 
         if isinstance(names, list):
             names = {task_id: names}

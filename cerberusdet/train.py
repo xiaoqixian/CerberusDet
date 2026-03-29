@@ -131,9 +131,9 @@ def train(
 
     # Optimizer
     if opt.old:
-        trainer = Averaging2(device, model, model_manager, train_loader, val_loader, dataset, imgsz, gs, loss_weights={"smoke": 5, "mask": 3, "helmet": 2})
+        trainer = Averaging2(device, model, model_manager, train_loader, val_loader, dataset, imgsz, gs)
     else:
-        trainer = Averaging(device, model, model_manager, train_loader, val_loader, dataset, imgsz, gs, loss_weights={"smoke": 5, "mask": 3, "helmet": 2})
+        trainer = Averaging(device, model, model_manager, train_loader, val_loader, dataset, imgsz, gs)
 
     # Resume
     start_epoch = trainer.resume(model_manager.ckpt)
