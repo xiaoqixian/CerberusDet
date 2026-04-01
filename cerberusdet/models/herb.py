@@ -20,6 +20,73 @@ from cerberusdet.utils.tal import dist2bbox, make_anchors
 cv2_time, cv3_time, post_time = 0, 0, 0
 cerb_head_time = 0
 
+class FiLM(nn.Module):
+  def __init__(self, channels, num_datasets):
+    super().__init__()
+    
+    self.gamma = nn.Embedding(num_datasets, channels)
+    self.beta  = nn.Embedding(num_datasets, channels)
+
+    # 初始化为 identity（非常关键）
+    nn.init.zeros_(self.gamma.weight)
+    nn.init.zeros_(self.beta.weight)
+
+  def forward(self, x, dataset_id):
+    if not torch.is_tensor(dataset_id):
+        dataset_id = torch.tensor([dataset_id], device=x.device)
+    # dataset_id: (B,)
+    gamma = self.gamma(dataset_id).view(-1, x.size(1), 1, 1)
+    beta  = self.beta(dataset_id).view(-1, x.size(1), 1, 1)
+
+    # residual form（推荐）
+    return x + gamma * x + beta
+
+class SEBlock(nn.Module):
+  def __init__(self, channel, reduction=16):
+    super().__init__()
+    
+    mid = max(1, channel // reduction)
+
+    self.avg_pool = nn.AdaptiveAvgPool2d(1)
+    self.fc = nn.Sequential(
+      nn.Conv2d(channel, mid, 1),
+      nn.ReLU(inplace=True),
+      nn.Conv2d(mid, channel, 1),
+      nn.Sigmoid()
+    )
+
+  def forward(self, x):
+    y = self.avg_pool(x)
+    y = self.fc(y)
+    return x * y
+
+class DatasetSE(nn.Module):
+  def __init__(self, channel, num_datasets, reduction=16):
+    super().__init__()
+    
+    mid = max(1, channel // reduction)
+    
+    self.avg_pool = nn.AdaptiveAvgPool2d(1)
+    
+    self.fc = nn.Sequential(
+      nn.Conv2d(channel, mid, 1),
+      nn.ReLU(),
+      nn.Conv2d(mid, channel, 1),
+      nn.Sigmoid()
+    )
+    
+    # dataset embedding → scaling
+    self.embed = nn.Embedding(num_datasets, channel)
+
+  def forward(self, x, dataset_id):
+    y = self.avg_pool(x)
+    y = self.fc(y)
+    
+    # dataset bias
+    d = self.embed(dataset_id).view(-1, x.size(1), 1, 1)
+    
+    return x * y * torch.sigmoid(d)
+
 # 辅助函数：确保通道数能被 divisor（通常是8）整除，这在硬件加速和模型裁剪中很常见
 def make_divisible(x, divisor=8):
     return math.ceil(x / divisor) * divisor
@@ -143,28 +210,42 @@ class HerbHead(nn.Module):
     shape = {}
     export = False
 
-    def __init__(self, task_nc: Dict, ch):
+    def __init__(self, task_nc: Dict, ch, separate_cv2 = False):
         super().__init__()
         self.reg_max = 16
         self.nl = len(ch)
+        self.separate_cv2 = separate_cv2
+
+        self.task_id_idx = {k:i for i, k in enumerate(task_nc.keys())}
 
         self.stride = torch.tensor((8., 16., 32.))
         c2 = max((16, ch[0] // 4, self.reg_max * 4))
         self.task_cv2 = nn.ModuleDict()
-        for task_id in task_nc.keys():
-            self.task_cv2[task_id] = nn.ModuleList(
-                nn.Sequential(Conv(x, c2, 3), Conv(c2, c2, 3), nn.Conv2d(c2, 4 * self.reg_max, 1)) for x in ch
-            )
+        if separate_cv2:
+            for task_id in task_nc.keys():
+                self.task_cv2[task_id] = nn.ModuleList(
+                    nn.Sequential(Conv(x, c2, 3), Conv(c2, c2, 3), nn.Conv2d(c2, 4 * self.reg_max, 1)) for x in ch
+                )
+        else:
+            self.cv2 = nn.ModuleList(nn.Sequential(Conv(x, c2, 3), Conv(c2, c2, 3), nn.Conv2d(c2, 4 * self.reg_max, 1)) for x in ch)
         c3 = ch[0]
         self.cv3 = nn.ModuleList(
-            nn.Sequential(Conv(x, c3, 3), Conv(c3, c3, 3)) for x in ch
+            nn.Sequential(Conv(x, c3, 3)) for x in ch
         )
+
+        self.use_dataset_se = False
+        if self.use_dataset_se:
+            self.cv3_film = nn.ModuleList(FiLM(c3, 3) for _ in ch)
+            self.cv3_se = nn.ModuleList(SEBlock(c3) for _ in ch)
 
         self.task_nc = task_nc
         self.task_cv3_ll = nn.ModuleDict() # cv3 last layer
 
         for task_id, nc in task_nc.items():
-            self.task_cv3_ll[task_id] = nn.ModuleList(nn.Conv2d(c3, nc, 1) for _ in ch)
+            if self.use_dataset_se:
+                self.task_cv3_ll[task_id] = nn.ModuleList(nn.Sequential(nn.Conv2d(c3, nc, 1)) for _ in ch)
+            else:
+                self.task_cv3_ll[task_id] = nn.ModuleList(nn.Sequential(Conv(c3, c3, 3), nn.Conv2d(c3, nc, 1)) for _ in ch)
         self.dfl = DFL(self.reg_max) if self.reg_max > 1 else nn.Identity()
 
     def forward(self, x, task_id):
@@ -180,15 +261,32 @@ class HerbHead(nn.Module):
             task_id = [task_id]
         
         cv2_out = []
-        for tid in task_id:
-            cv2 = self.task_cv2[tid]
-            cv2_out.append([cv2[i](x[i]) for i in range(len(x))])
+        if self.separate_cv2:
+            for tid in task_id:
+                cv2 = self.task_cv2[tid]
+                cv2_out.append([cv2[i](x[i]) for i in range(len(x))])
+        else:
+            cv2_x = [self.cv2[i](x[i]) for i in range(len(x))]
+            cv2_out = [cv2_x] * len(self.task_nc)
 
         cv3_mid = [self.cv3[i](x[i]) for i in range(len(x))]
         cv3_out = []
-        for tid in task_id:
-            cv3_ll = self.task_cv3_ll[tid]
-            cv3_out.append([cv3_ll[i](cv3_mid[i]) for i in range(len(cv3_mid))])
+        if self.use_dataset_se:
+            for tid in task_id:
+                cv3_ll = self.task_cv3_ll[tid]
+                tid_idx = self.task_id_idx[tid]
+                ys = []
+                for i in range(len(cv3_mid)):
+                    y = self.cv3_film[i](cv3_mid[i], tid_idx)
+                    y = self.cv3_se[i](y)
+                    y = cv3_ll[i](y)
+                    ys.append(y)
+
+                cv3_out.append(ys)
+        else:
+            for tid in task_id:
+                cv3_ll = self.task_cv3_ll[tid]
+                cv3_out.append([cv3_ll[i](cv3_mid[i]) for i in range(len(cv3_mid))])
 
         out = []
         for i, (cv2_x, cv3_x) in enumerate(zip(cv2_out, cv3_out)):
@@ -211,24 +309,40 @@ class HerbHead(nn.Module):
         assert isinstance(task_id, str)
         assert task_id in self.task_cv3_ll, f"Unknown task_id {task_id}"
 
-        cv2 = self.task_cv2[task_id]
+        cv2 = self.task_cv2[task_id] if self.separate_cv2 else self.cv2
         cv3_ll = self.task_cv3_ll[task_id]
-        for i in range(len(x)):
-            x[i] = torch.cat((cv2[i](x[i]), cv3_ll[i](self.cv3[i](x[i]))), 1)
+        tid_idx = self.task_id_idx[task_id]
+        if self.use_dataset_se:
+            cv3_out = []
+            for i in range(len(x)):
+                y = self.cv3[i](x[i])
+                y = self.cv3_film[i](y, tid_idx)
+                y = self.cv3_se[i](y)
+                y = cv3_ll[i](y)
+                cv3_out.append(y)
+            for i in range(len(x)):
+                x[i] = torch.cat((cv2[i](x[i]), cv3_out[i]), 1)
+        else:
+            for i in range(len(x)):
+                x[i] = torch.cat((cv2[i](x[i]), cv3_ll[i](self.cv3[i](x[i]))), 1)
         
         return x
 
     def bias_init(self):
         m = self
 
-        for cv2 in m.task_cv2.values():
-            for a in cv2:
+        if self.separate_cv2:
+            for cv2 in m.task_cv2.values():
+                for a in cv2:
+                    a[-1].bias.data[:] = 1.0
+        else:
+            for a in self.cv2:
                 a[-1].bias.data[:] = 1.0
 
         for task_id, cv3 in m.task_cv3_ll.items():
             for b, s in zip(cv3, m.stride):
                 nc = m.task_nc[task_id]
-                b.bias.data[:nc] = math.log(5 / nc / (640 / s) ** 2)
+                b[-1].bias.data[:nc] = math.log(5 / nc / (640 / s) ** 2)
 
 class HeadInfo:
     def __init__(self, nc):
@@ -305,7 +419,7 @@ if __name__ == "__main__":
     if len(sys.argv) > 2 and sys.argv[2] == "cerb":
         model = CerbDet(cfg)
     else:
-        model = HerbDet(cfg, ["smoke", "mask", "helmet"], [1,2,2])
+        model = HerbDet(cfg, ["smoke", "mask", "helmet"], [1,2,2], {})
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if device.type != 'cuda':
         print("警告: 当前未检测到 CUDA，正在使用 CPU 测速，结果可能无法反映真实性能。")

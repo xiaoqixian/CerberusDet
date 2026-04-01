@@ -18,8 +18,11 @@ from cerberusdet.evolvers.predefined_evolvers import EVOLVER_TYPES
 from cerberusdet.models.cerberus import CerberusDet
 from cerberusdet.models.experimental import attempt_load
 from cerberusdet.models.herb import HerbDet
+from cerberusdet.models.kerb import KerbDet
 from cerberusdet.trainers.averaging import Averaging
-from cerberusdet.trainers.averaging2 import Averaging2
+from cerberusdet.trainers.herb_averaging import HerbAveraging
+from cerberusdet.trainers.kerb_averaging import KerbAveraging
+from cerberusdet.trainers.pcgrad import PCGradTrainer
 from cerberusdet.utils.checks import check_file, check_git_status, check_requirements
 from cerberusdet.utils.general import check_img_size, colorstr, get_latest_run, increment_path, init_seeds, set_logging
 from cerberusdet.utils.models_manager import ModelManager
@@ -72,10 +75,12 @@ def train(
 
     # Model, EMA
     verbose_model = not evolve
-    if opt.old:
-        model, ema = model_manager.load_model(cfg, device, verbose_model)
+    if opt.herb:
+        model, ema = model_manager.load_herb(cfg, device, verbose_model)
+    elif opt.kerb:
+        model, ema = model_manager.load_kerb(cfg, device, verbose_model)
     else:
-        model, ema = model_manager.load_model2(cfg, device, verbose_model)
+        model, ema = model_manager.load_model(cfg, device, verbose_model)
 
     # Image sizes
     gs = max(int(model.stride.max()), 32)  # grid size (max stride)
@@ -89,7 +94,7 @@ def train(
                 assert nl == head.nl
             assert hasattr(head, "stride")
 
-    elif isinstance(model, HerbDet):
+    elif isinstance(model, (HerbDet, KerbDet)):
         nl = 3
     else:
         nl = model.model[-1].nl  # number of detection layers (used for scaling hyp['obj'])
@@ -130,8 +135,12 @@ def train(
     assert len(dataset) == model_manager.num_tasks
 
     # Optimizer
-    if opt.old:
-        trainer = Averaging2(device, model, model_manager, train_loader, val_loader, dataset, imgsz, gs)
+    if opt.herb:
+        trainer = HerbAveraging(device, model, model_manager, train_loader, val_loader, dataset, imgsz, gs)
+    elif opt.kerb:
+        trainer = KerbAveraging(device, model, model_manager, train_loader, val_loader, dataset, imgsz, gs)
+    elif opt.pcgrad:
+        trainer = PCGradTrainer(device, model, model_manager, train_loader, val_loader, dataset, imgsz, gs)
     else:
         trainer = Averaging(device, model, model_manager, train_loader, val_loader, dataset, imgsz, gs)
 
@@ -343,8 +352,11 @@ def parse_opt(known=False):
     parser.add_argument("--skip-batches", action="store_true",
                         help="skip batches of small datasets so that the model sees them only once per epoch.")
 
-    parser.add_argument("--old", action="store_true")
-    opt = parser.parse_known_args()[0] if known else parser.parse_args()
+    parser.add_argument("--herb", action="store_true", help="fuck")
+    parser.add_argument("--kerb", action="store_true", help="fuck")
+    parser.add_argument("--pcgrad", action="store_true")
+    opt = parser.parse_args()
+
     return opt
 
 

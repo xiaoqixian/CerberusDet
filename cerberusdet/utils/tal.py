@@ -85,25 +85,37 @@ class TaskAlignedAssigner(nn.Module):
         self.bs = pd_scores.size(0)
         self.n_max_boxes = gt_bboxes.size(1)
 
+        # 如果完全没有目标
         if self.n_max_boxes == 0:
             device = gt_bboxes.device
             return (torch.full_like(pd_scores[..., 0], self.bg_idx).to(device), torch.zeros_like(pd_bboxes).to(device),
-                    torch.zeros_like(pd_scores).to(device), torch.zeros_like(pd_scores[..., 0]).to(device),
+                    torch.zeros_like(pd_scores).to(device), torch.zeros_like(pd_scores[..., 0], dtype=torch.bool).to(device),
                     torch.zeros_like(pd_scores[..., 0]).to(device))
 
+        # mask_pos: 满足“在 GT 框内部”且在“Top-K 候选名单”中的初始正样本掩码
+        # align_metric: 对齐得分（结合了分类分数和预测 IoU 的综合分数 $t = s^{\alpha} \times u^{\beta}$）
+        # overlaps: 预测框与真实框的重叠度（IoU）
         mask_pos, align_metric, overlaps = self.get_pos_mask(pd_scores, pd_bboxes, gt_labels, gt_bboxes, anc_points,
                                                              mask_gt)
 
+        # 检查如果一个网格点同时匹配了多个 GT，它会根据 IoU (overlaps) 把它唯一分配给最匹配的那个 GT
+        # target_gt_idx: 每个网格点最终匹配的那个 GT 框的索引
+        # fg_mask: 全局前景掩码（1 表示该点负责预测物体，0 表示是背景）
+        # mask_pos: 冲突解决后，去重净化的正样本掩码
         target_gt_idx, fg_mask, mask_pos = select_highest_overlaps(mask_pos, overlaps, self.n_max_boxes)
 
-        # assigned target
+        # 根据上面算好的索引 target_gt_idx，把真实的类别（Cat/Dog）、真实的坐标（[x,y,w,h]）一一映射提取出来，组装成和 pd_bboxes 形状对齐的 Target 张量
         target_labels, target_bboxes, target_scores = self.get_targets(gt_labels, gt_bboxes, target_gt_idx, fg_mask)
 
         # normalize
         align_metric *= mask_pos
+        # 针对每一个 GT 框，找到被分配给它的所有正样本网格点中最高的对齐得分
         pos_align_metrics = align_metric.amax(axis=-1, keepdim=True)  # b, max_num_obj
+        # 针对每一个 GT 框，找到被分配给它的所有正样本网格点中最高的IoU
         pos_overlaps = (overlaps * mask_pos).amax(axis=-1, keepdim=True)  # b, max_num_obj
+        # 让这个 GT 框得分最高的那个网格点的分数值，严格等于这个框内最高的 IoU。其他点的得分按比例缩小
         norm_align_metric = (align_metric * pos_overlaps / (pos_align_metrics + self.eps)).amax(-2).unsqueeze(-1)
+        # 得到软标签得分
         target_scores = target_scores * norm_align_metric
 
         return target_labels, target_bboxes, target_scores, fg_mask.bool(), target_gt_idx

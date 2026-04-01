@@ -95,6 +95,7 @@ class Averaging(BaseTrainer):
         return self.optimizer.state_dict()
 
     def train_epoch(self, model, ema, epoch, local_rank, world_size):
+        model.epoch += 1
 
         if hasattr(de_parallel(model), "heads"):  # CerberNet
             if epoch < self.opt.freeze_shared_till_epoch:
@@ -116,6 +117,11 @@ class Averaging(BaseTrainer):
         # start epoch
         self.reset_print_info(local_rank)
         pbar = enumerate(range(self.nb))
+
+        num_branches = dict()
+        for idx, (ctrl, block) in enumerate(de_parallel(model).control_blocks()):
+            n_branches = max(len(ctrl.serving_tasks), 1.0)
+            num_branches[idx] = torch.tensor(n_branches, device=self.device)
 
         progress_bar = tqdm(total=self.nb) if local_rank in [-1, 0] else None
 
@@ -177,10 +183,17 @@ class Averaging(BaseTrainer):
 
             if self.use_batch_skipping:
                 # update num branches for each block
-                pass
+                num_branches = dict()
+                for idx, (ctrl, block) in enumerate(de_parallel(model).control_blocks()):
+                    serving_tasks = list(ctrl.serving_tasks.keys())
+                    for t in skipped_tasks:
+                        if t in serving_tasks:
+                            serving_tasks.remove(t)
+                    n_branches = max(len(serving_tasks), 1.0)
+                    num_branches[idx] = torch.tensor(n_branches, device=self.device)
 
             #w0 = model.blocks[0].model[0].conv.weight.detach().clone()
-            self.optimizer_step(model, ema)
+            self.optimizer_step(model, ema, num_branches)
             #w1 = model.blocks[0].model[0].conv.weight.detach()
 
         # Scheduler
@@ -192,17 +205,19 @@ class Averaging(BaseTrainer):
             for task_i, task in enumerate(self.task_ids):
                 self.model_manager.train_log(task, lr, self.mloss_per_task[task_i], epoch, self.stat[task])
 
-    def optimizer_step(self, model, ema):
+    def optimizer_step(self, model, ema, num_branches):
 
         self.scaler.unscale_(self.optimizer)  # unscale gradients
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=10.0)  # clip gradients
 
-        nt = len(model.heads)
         # averaging out body gradients
-        for p_name, p in model.named_parameters():
-            if not p.requires_grad or p.grad is None: continue
-            if not p_name.startswith("head.task_cv3_ll"):
-                p.grad /= nt
+        for idx, (_, block) in enumerate(de_parallel(model).control_blocks()):
+            for p_name, p in block.named_parameters():
+                if not p.requires_grad:
+                    continue
+                if p.grad is None:
+                    continue
+                p.grad /= num_branches[idx]
 
         self.scaler.step(self.optimizer)  # optimizer.step
         self.scaler.update()

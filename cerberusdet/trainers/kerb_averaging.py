@@ -3,25 +3,29 @@ import os
 import random
 from typing import Union, List
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.optim.lr_scheduler as lr_scheduler
 from cerberusdet.models.cerberus import CerberusDet
 from cerberusdet.trainers.base_trainer import BaseTrainer
 from cerberusdet.utils.general import colorstr, one_cycle
+from cerberusdet.utils.loss import Loss, SideMaskLoss
 from cerberusdet.utils.plots import plot_lr_scheduler
+from cerberusdet.utils.metrics import fitness
 from cerberusdet.utils.torch_utils import de_parallel, get_hyperparameter
 from loguru import logger
 from torch.cuda import amp
 from tqdm import tqdm
 import warnings
+from cerberusdet import val
 warnings.simplefilter(action='ignore', category=FutureWarning)
 
 LOGGER = logging.getLogger(__name__)
 LOCAL_RANK = int(os.getenv("LOCAL_RANK", -1))
 
 
-class Averaging2(BaseTrainer):
+class KerbAveraging(BaseTrainer):
     """
     Gradient averaging
     """
@@ -68,6 +72,10 @@ class Averaging2(BaseTrainer):
         self.loss_weights = dict((k, torch.tensor(v, device=device)) for k, v in loss_weights.items())
         self.nc = self.model_manager.data_dict["nc"]
 
+    def set_loss(self, model):
+        self.main_loss = SideMaskLoss(de_parallel(model), self.task_ids)
+        self.side_loss = Loss(de_parallel(model), self.task_ids)
+
     def resume(self, ckpt):
 
         start_epoch = 0
@@ -102,7 +110,8 @@ class Averaging2(BaseTrainer):
             elif 0 < self.opt.freeze_shared_till_epoch == epoch:
                 CerberusDet.unfreeze_shared_layers(model)
 
-        plots = not self.opt.evolve
+        # plots = not self.opt.evolve
+        plots = False
         model.train()
 
         loader_iterators = []
@@ -116,11 +125,6 @@ class Averaging2(BaseTrainer):
         # start epoch
         self.reset_print_info(local_rank)
         pbar = enumerate(range(self.nb))
-
-        num_branches = dict()
-        for idx, (ctrl, block) in enumerate(de_parallel(model).control_blocks()):
-            n_branches = max(len(ctrl.serving_tasks), 1.0)
-            num_branches[idx] = torch.tensor(n_branches, device=self.device)
 
         progress_bar = tqdm(total=self.nb) if local_rank in [-1, 0] else None
 
@@ -156,13 +160,21 @@ class Averaging2(BaseTrainer):
                 # Forward
                 # do inference with backward
                 with amp.autocast(enabled=self.cuda):
-                    output = model(batch["img"], task_id)  # forward
+                    main_preds, side_out = model(batch["img"], task_id)  # forward
 
-                    loss, loss_items = self.compute_loss(output, batch, task_id)  # loss scaled by batch_size
-                    if local_rank != -1:
-                        loss *= world_size  # gradient averaged between devices in DDP mode
+                    if main_preds is not None:
+                        loss, loss_items = self.main_loss(main_preds, batch, task_id, side_out=side_out)
+                        if local_rank != -1:
+                            loss *= world_size  # gradient averaged between devices in DDP mode
 
-                    wloss = self.loss_weights[task_id] * loss
+                        wloss = self.loss_weights[task_id] * loss
+                    else: # side head output
+                        loss, loss_items = self.side_loss(side_out, batch, task_id)  # loss scaled by batch_size
+                        print(f"task {task_id} loss: box {loss_items[0]} cls {loss_items[1]} dfs {loss_items[2]} sum {loss_items[3]}")
+                        if local_rank != -1:
+                            loss *= world_size  # gradient averaged between devices in DDP mode
+
+                        wloss = self.loss_weights[task_id] * loss
 
                 # Backward
                 self.scaler.scale(wloss).backward()
@@ -180,19 +192,8 @@ class Averaging2(BaseTrainer):
                     if plots:
                         self.model_manager.plot_train_images(i, task_id, batch, de_parallel(model))
 
-            if self.use_batch_skipping:
-                # update num branches for each block
-                num_branches = dict()
-                for idx, (ctrl, block) in enumerate(de_parallel(model).control_blocks()):
-                    serving_tasks = list(ctrl.serving_tasks.keys())
-                    for t in skipped_tasks:
-                        if t in serving_tasks:
-                            serving_tasks.remove(t)
-                    n_branches = max(len(serving_tasks), 1.0)
-                    num_branches[idx] = torch.tensor(n_branches, device=self.device)
-
             #w0 = model.blocks[0].model[0].conv.weight.detach().clone()
-            self.optimizer_step(model, ema, num_branches)
+            self.optimizer_step(model, ema)
             #w1 = model.blocks[0].model[0].conv.weight.detach()
 
         # Scheduler
@@ -204,19 +205,10 @@ class Averaging2(BaseTrainer):
             for task_i, task in enumerate(self.task_ids):
                 self.model_manager.train_log(task, lr, self.mloss_per_task[task_i], epoch, self.stat[task])
 
-    def optimizer_step(self, model, ema, num_branches):
+    def optimizer_step(self, model, ema):
 
         self.scaler.unscale_(self.optimizer)  # unscale gradients
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=10.0)  # clip gradients
-
-        # averaging out body gradients
-        for idx, (_, block) in enumerate(de_parallel(model).control_blocks()):
-            for p_name, p in block.named_parameters():
-                if not p.requires_grad:
-                    continue
-                if p.grad is None:
-                    continue
-                p.grad /= num_branches[idx]
 
         self.scaler.step(self.optimizer)  # optimizer.step
         self.scaler.update()
@@ -224,6 +216,88 @@ class Averaging2(BaseTrainer):
         if ema:
             ema.update(model)
 
+    def val_epoch(self, model, ema, epoch, world_size):
+
+        if not self.opt.evolve:
+            final_epoch = (epoch + 1 == self.model_manager.epochs) or self.stopper.possible_stop
+        else:
+            final_epoch = epoch + 1 == self.model_manager.epochs
+
+        if not (not self.opt.noval or final_epoch):
+            return {}
+
+        plots = not self.opt.evolve
+
+        ema.update_attr(model, include=["yaml", "nc", "hyp", "names", "stride", "class_weights", "epoch", "detached", "detach_epoch"])
+        fitness_per_task = dict()
+        results_per_task = dict()
+
+        for task_i, (task, val_loader) in enumerate(zip(self.task_ids, self.val_loaders)):
+
+            nc = self.model_manager.data_dict["nc"][task_i]
+
+            # mAP
+            results, maps, _ = val.run2(
+                self.model_manager.data_dict,
+                batch_size=max(self.batch_size) if isinstance(self.batch_size, list) else self.batch_size,
+                imgsz=self.imgsz,
+                model=ema.ema,
+                single_cls=self.opt.single_cls,
+                dataloader=val_loader,
+                save_dir=self.model_manager.save_dir,
+                verbose=nc < 50 and final_epoch and not self.opt.evolve,
+                plots=False,
+                compute_loss=self.main_loss if model.detached else self.side_loss,
+                task_id=task,
+                task_ind=task_i,
+                cls_offset=model.task_id_range[task][0]
+            )
+            results_per_task[task] = results
+            self.maps_per_task[task] = maps
+
+            # Update best mAP
+            fi = fitness(np.array(results).reshape(1, -1))  # weighted combination of [P, R, mAP@.5, mAP@.5-.95]
+            fitness_per_task[task] = fi
+            if fi > self.best_fitness_per_task[task]:
+                self.best_fitness_per_task[task] = fi
+
+                # Save best task model
+                if (not self.opt.nosave) or final_epoch:  # if save
+                    # NOTE: just to track models, but not for training resuming later
+                    self.model_manager.save_best_task_model(
+                        task,
+                        epoch,
+                        self.best_fitness_per_task,  # does not relate to cur ckpt (other tasks values)
+                        self.best_fitness,  # does not relate to cur ckpt
+                        model,
+                        ema,
+                        self.get_optimizer_dict(),
+                    )
+
+            # Write
+            self.model_manager.val_log(task, results, epoch, is_best=self.best_fitness_per_task[task] == fi)
+
+        # Mean overall fitness
+        self.last_fitness = np.mean(list(fitness_per_task.values()))
+        print("Cur fitness:", fitness_per_task, self.last_fitness)
+        if self.last_fitness > self.best_fitness:
+            self.best_fitness = self.last_fitness
+
+        # Save model
+        if (not self.opt.nosave) or final_epoch:  # if save
+            # save only last model during evolve
+            is_best = self.best_fitness == self.last_fitness and not self.opt.evolve
+            self.model_manager.save_model(
+                epoch,
+                self.best_fitness_per_task,
+                self.best_fitness,
+                model,
+                ema,
+                self.get_optimizer_dict(),
+                is_best,
+            )
+
+        return results_per_task
 
 def init_optimizer(g, lr, momentum, name="SGD"):
 
