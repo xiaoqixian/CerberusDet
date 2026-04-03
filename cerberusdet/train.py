@@ -1,4 +1,5 @@
 import argparse
+from copy import deepcopy
 import logging
 import os
 import time
@@ -243,6 +244,20 @@ def train(
             stop = trainer.stopper(epoch=epoch, fitness=trainer.last_fitness)
             if stop:
                 break
+
+        if model.epoch == model.detach_epoch:
+            torch.save({
+                "model": deepcopy(model).half(),
+                "ema": deepcopy(ema.ema).half(),
+                "epoch": model.epoch,
+                "updates": ema.updates,
+                "optimizer": trainer.optimizer.state_dict(),
+                "best_fitness_per_task": trainer.best_fitness_per_task,
+                "best_fitness": trainer.best_fitness,
+                "training_results": None,
+            }, model_manager.save_dir / "weights/detach.pt")
+
+            model.freeze_bbnk()
 
     # end training
     if RANK in [-1, 0]:

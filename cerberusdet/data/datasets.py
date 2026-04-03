@@ -200,7 +200,8 @@ class LoadImagesAndLabels(Dataset):  # for training/testing
         self.hyp = get_task_hyperparams(hyp, self.task_ind, task_names[task_ind] if task_names is not None else None)
         self.image_weights = image_weights
         self.rect = False if image_weights else rect
-        self.mosaic = self.augment and not self.rect  # load 4 images at a time into a mosaic (only during training)
+        # self.mosaic = self.augment and not self.rect  # load 4 images at a time into a mosaic (only during training)
+        self.mosaic = False
         self.mosaic_border = [-img_size // 2, -img_size // 2]
         self.stride = stride
         self.path = path

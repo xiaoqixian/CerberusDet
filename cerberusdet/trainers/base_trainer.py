@@ -78,7 +78,7 @@ class BaseTrainer:
             log_headers += ("%10s" * 2) % ("labels", "img_size")
             LOGGER.info(log_headers)
 
-    def _log_info(self, epoch, task_id, local_rank, loss_items, nb, imsz):
+    def _log_info(self, epoch, task_id, local_rank, loss_items, nb, imsz, detached=False):
 
         if local_rank in [-1, 0]:
             task_i = self.task_ids.index(task_id)
@@ -88,7 +88,7 @@ class BaseTrainer:
             )  # update mean losses
             mem = "%.3gG" % (torch.cuda.memory_reserved() / 1e9 if torch.cuda.is_available() else 0)  # (GB)
             self.stat[task_id] = ("%10s" * 3 + "%10.4g" * (6 + n_add_losses)) % (
-                f"{task_id}",
+                f"{task_id}{'*' if detached else ''}",
                 f"{epoch}/{self.model_manager.epochs - 1}",
                 mem,
                 *self.mloss_per_task[task_i],

@@ -72,6 +72,8 @@ class KerbAveraging(BaseTrainer):
         self.loss_weights = dict((k, torch.tensor(v, device=device)) for k, v in loss_weights.items())
         self.nc = self.model_manager.data_dict["nc"]
 
+        self.loss_log_path = model_manager.loss_log_path
+
     def set_loss(self, model):
         self.main_loss = SideMaskLoss(de_parallel(model), self.task_ids)
         self.side_loss = Loss(de_parallel(model), self.task_ids)
@@ -103,6 +105,7 @@ class KerbAveraging(BaseTrainer):
         return self.optimizer.state_dict()
 
     def train_epoch(self, model, ema, epoch, local_rank, world_size):
+        model.epoch += 1
 
         if hasattr(de_parallel(model), "heads"):  # CerberNet
             if epoch < self.opt.freeze_shared_till_epoch:
@@ -170,17 +173,19 @@ class KerbAveraging(BaseTrainer):
                         wloss = self.loss_weights[task_id] * loss
                     else: # side head output
                         loss, loss_items = self.side_loss(side_out, batch, task_id)  # loss scaled by batch_size
-                        print(f"task {task_id} loss: box {loss_items[0]} cls {loss_items[1]} dfs {loss_items[2]} sum {loss_items[3]}")
                         if local_rank != -1:
                             loss *= world_size  # gradient averaged between devices in DDP mode
 
                         wloss = self.loss_weights[task_id] * loss
 
+                with open(self.loss_log_path, "a") as f:
+                    f.write(f"epoch {epoch}, box {loss_items[0]}, cls {loss_items[1]}, dfs {loss_items[2]}, sum {loss_items[3]}\n")
+                
                 # Backward
                 self.scaler.scale(wloss).backward()
 
                 n_lbls = batch["bboxes"].shape[0]
-                self._log_info(epoch, task_id, local_rank, loss_items, n_lbls, batch["img"].shape[-1])
+                self._log_info(epoch, task_id, local_rank, loss_items, n_lbls, batch["img"].shape[-1], model.detached)
 
                 if local_rank in [-1, 0]:
                     # print randomly one of the tasks' statistics
@@ -250,7 +255,7 @@ class KerbAveraging(BaseTrainer):
                 compute_loss=self.main_loss if model.detached else self.side_loss,
                 task_id=task,
                 task_ind=task_i,
-                cls_offset=model.task_id_range[task][0]
+                cls_offset=model.task_id_range[task][0] if model.detached else 0
             )
             results_per_task[task] = results
             self.maps_per_task[task] = maps

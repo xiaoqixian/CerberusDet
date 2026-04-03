@@ -90,6 +90,10 @@ class KerbDet(nn.Module):
         self.bbnk.backbone.load_state_dict(bb_sd, strict=True)
         self.bbnk.neck.load_state_dict(nk_sd, strict=True)
 
+    def freeze_bbnk(self):
+        for p in self.bbnk.parameters():
+            p.requires_grad = False
+
     def get_head(self, task_id):
         return self.side_heads[task_id]
 
@@ -104,9 +108,9 @@ class KerbDet(nn.Module):
             return None, self.side_heads[task_id](x)
         else:
             self.detached = True
-            side_out = []
+            side_out = {}
             with torch.no_grad():
                 for tid, head in self.side_heads.items():
                     if tid == task_id: continue
-                    side_out.append(head(x))
+                    side_out[tid] = head(x)
             return self.main_head(x), side_out

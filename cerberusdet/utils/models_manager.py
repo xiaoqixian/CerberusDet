@@ -44,6 +44,9 @@ class ModelManager:
         self.best = wdir / "best.pt"
         self.results_file = self.save_dir / "results.txt"
 
+        self.val_log_path = self.save_dir / "val.log"
+        self.loss_log_path = self.save_dir / "loss.log"
+
         self.opt = opt
         self.rank = rank
 
@@ -180,7 +183,6 @@ class ModelManager:
         return state_dict, loaded
 
     def load_model(self, cfg, device, verbose=True):
-        breakpoint()
         pretrained = self.weights.endswith(".pt")
         loaded = False
         if self.rank in [-1, 0]:
@@ -303,7 +305,12 @@ class ModelManager:
         model = KerbDet(cfg=cfg, task_ids=self.task_ids, nc_list=self.data_dict["nc"], names=names).to(device)
         if pretrained:
             self.ckpt = torch.load(self.weights, map_location=device, weights_only=False)  # load checkpoint
-            model.load_pretrained(self.ckpt)
+            if "model" in self.ckpt:
+                model.load_state_dict(self.ckpt["model"].float().state_dict(), strict=True)
+                model.epoch = self.ckpt["epoch"]
+                model.freeze_bbnk()
+            else:
+                model.load_pretrained(self.ckpt)
 
         ema = ModelEMA(model) if self.rank in [-1, 0] else None
         if self.ckpt:
@@ -312,6 +319,21 @@ class ModelManager:
                 LOGGER.info("Loading ema from ckpt..")
                 ema.ema.load_state_dict(self.ckpt["ema"].float().state_dict())
                 ema.updates = self.ckpt["updates"]
+
+            start_epoch = self.ckpt.get("epoch", -1) + 1
+            if self.opt.resume:
+                assert start_epoch > 0, "%s training to %g epochs is finished, nothing to resume." % (
+                    self.weights,
+                    self.epochs,
+                )
+
+            if self.epochs < start_epoch:
+                LOGGER.info(
+                    "%s has been trained for %g epochs. Fine-tuning for %g additional epochs."
+                    % (self.weights, self.ckpt["epoch"], self.epochs)
+                )
+                self.epochs += self.ckpt["epoch"]  # finetune additional epochs
+                
         return model, ema
 
     def save_model(
